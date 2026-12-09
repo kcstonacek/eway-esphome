@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <algorithm>
 
 namespace microinv {
 
@@ -103,7 +104,7 @@ inline uint32_t u32le(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 1
 // ---- Telemetry (reply to CMD_TELEMETRY) -----------------------------------------
 // data: gridV u16 (x0.1 V) | gridF u16 (x0.1 Hz) | n u8 | n x Channel(15 bytes)
 struct Channel {
-  uint8_t id;
+  uint8_t status;      // bits 0-2 run state, bit 3 grid-connection conditions met, bit 4 outputting
   float power_w;       // u16 x0.1 W
   float pv_voltage;    // u16 x0.1 V
   float pv_current;    // u16 x0.01 A
@@ -130,7 +131,7 @@ inline bool parse_telemetry(const std::vector<uint8_t> &f, Telemetry &t) {
   for (uint8_t i = 0; i < t.n && i < 4; i++) {
     if (off + 15 > len) return false;
     const uint8_t *c = d + off;
-    t.ch[i].id = c[0];
+    t.ch[i].status = c[0];
     t.ch[i].power_w = u16le(c + 1) / 10.0f;
     t.ch[i].pv_voltage = u16le(c + 3) / 10.0f;
     t.ch[i].pv_current = u16le(c + 5) / 100.0f;
@@ -176,6 +177,20 @@ inline const char *chip_name(uint8_t c) {
   }
 }
 
+// Channel status byte (same byte the stock app's BLE self-test decodes).
+inline uint8_t run_state(uint8_t status) { return status & 0x07; }
+inline bool conditions_met(uint8_t status) { return status & 0x08; }
+inline bool outputting(uint8_t status) { return status & 0x10; }
+// Summary enum for Home Assistant. The vendor's names for run states 0-7 and for the
+// individual warning/error numbers are not recoverable, so only the known bits are named.
+inline const char *channel_status(const Channel &c) {
+  if (c.err) return "Fault";
+  if (c.warn) return "Warning";
+  if (outputting(c.status)) return "Outputting";
+  if (conditions_met(c.status)) return "Ready";
+  return "Waiting for grid";
+}
+
 // Stock cloud error code from a channel's warning/error bytes.
 inline int err_code(uint8_t warn, uint8_t err) {
   if (err) return err <= 0x7F ? err : err - 0x76;
@@ -189,9 +204,11 @@ inline std::vector<uint8_t> req_telemetry() { return encode(CMD_TELEMETRY, nullp
 // Connect (value 0) or disconnect (value 1) the inverter output. Cloud "inverter-lock" = 1 maps to connect.
 inline std::vector<uint8_t> req_grid(bool connected) { return encode(CMD_CONTROL, {CTRL_GRID, (uint8_t) (connected ? 0 : 1), 0x00}); }
 inline std::vector<uint8_t> req_restart()   { return encode(CMD_CONTROL, {CTRL_RESTART, 0x01, 0x00}); }
-// Stock firmware's "vn-power" handler sends selector 0x01 with the flag bit set, value = requested power.
-inline std::vector<uint8_t> req_power_limit(uint16_t value) {
-  return encode(CMD_POWER_LIMIT, {0x81, (uint8_t) (value & 0xFF), (uint8_t) (value >> 8)});
+// Stock firmware's "vn-power" handler always sends selector 0x81 (0x01 with bit 7 set), value = requested
+// power. What bit 7 means is unknown: it may be "write" (vs read) or "save to the MCU's flash". A
+// different selector can be passed to experiment (e.g. 0x01).
+inline std::vector<uint8_t> req_power_limit(uint16_t value, uint8_t selector = 0x81) {
+  return encode(CMD_POWER_LIMIT, {selector, (uint8_t) (value & 0xFF), (uint8_t) (value >> 8)});
 }
 inline std::vector<uint8_t> ack_mcu_event(uint8_t flags, uint8_t v) { return encode(CMD_MCU_EVENT, {flags, v}); }
 
@@ -375,6 +392,43 @@ inline bool parse_vendor_cmd(const std::string &js, std::string &id, double &val
   }
   return true;
 }
+
+// ---- Microgrid frequency response (power-frequency droop) -----------------------------
+// A Victron Multi/Quattro raises the AC frequency (towards ~53 Hz) when it wants AC-coupled PV
+// to back off. Curve (defaults in brackets):
+//   f <  f_start (50.2)            : p_max (full power; anything under 50 Hz included)
+//   f == f_start                   : p_max - step_w (200 W) immediately
+//   f_start .. f_min (52.8)        : falls from (p_max - step_w) to p_min (100 W) along
+//                                    (1 - x)^shape, x = position in the band. shape > 1 drops
+//                                    fast at first (2 = quadratic); shape = 1 is linear
+//   f_min .. f_off (53.0)          : p_min
+//   f >= f_off                     : 0 (the caller disconnects the output)
+struct DroopCurve { float f_start, f_min, f_off, step_w, p_min, shape; };
+inline float droop_limit(float f, float p_max, const DroopCurve &c) {
+  if (!std::isfinite(f) || !(c.f_min > c.f_start) || !(c.f_off >= c.f_min)) return p_max;
+  constexpr float eps = 0.005f;   // frequency arrives in 0.1 Hz steps; avoid float edge effects
+  if (f < c.f_start - eps) return p_max;
+  if (f >= c.f_off - eps) return 0.0f;
+  const float p_min = std::min(c.p_min, p_max);
+  if (f >= c.f_min - eps) return p_min;
+  const float p1 = std::max(p_max - c.step_w, p_min);
+  const float x = (f - c.f_start) / (c.f_min - c.f_start);
+  return p_min + (p1 - p_min) * std::pow(1.0f - x, c.shape > 0 ? c.shape : 1.0f);
+}
+
+// Decide whether a new power-limit value is worth sending. Avoids a UART write every second for
+// tiny changes (the MCU may store the limit in its own flash). Always sends the first value,
+// 0 W, and a return to full power.
+struct LimitState { int last_sent = -1; };
+inline LimitState &limit_state() { static LimitState s; return s; }
+inline bool limit_should_send(int target, int p_max, int min_step) {
+  const int last = limit_state().last_sent;
+  if (last < 0) return true;
+  if (target == last) return false;
+  if (target == 0 || target >= p_max) return true;
+  return std::abs(target - last) >= min_step;
+}
+inline void limit_mark_sent(int w) { limit_state().last_sent = w; }
 
 // Single decoder instance (ESPHome declares globals before includes, so a custom-typed
 // `globals:` entry can't see this namespace; use this accessor instead).

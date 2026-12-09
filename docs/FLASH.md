@@ -88,6 +88,28 @@ The unit then boots ESPHome, joins your Wi-Fi, and appears in Home Assistant.
 
 ---
 
+### 2.4 Changing MQTT and Wi-Fi settings over BLE (optional)
+
+While the stock firmware is still installed, the same script can change the unit's settings over the same unpaired BLE link. It uses the commands the Easy PV app uses. Settings are applied before any image is sent, and can also be changed on their own:
+
+```bash
+python3 tools/ble_ota.py --read-settings                       # shows model, device ID, MQTT URI/user/password, Wi-Fi
+python3 tools/ble_ota.py --mqtt-uri mqtt://192.168.1.10:1883 --mqtt-user inverter --mqtt-password secret
+python3 tools/ble_ota.py --wifi-ssid MyNet --wifi-password 'pa55word'
+python3 tools/ble_ota.py --mqtt-uri mqtt://192.168.1.10:1883 <name>-firmware.ota.bin   # settings, then flash
+```
+
+| Option | What the stock firmware does | Survives ESPHome? |
+|---|---|---|
+| `--mqtt-uri` | Writes `ptFact + 0x26`, rewrites both ptFact copies with a new checksum and restarts its MQTT client | **Yes**: ESPHome's vendor-cloud relay reads ptFact |
+| `--mqtt-user` + `--mqtt-password` | Same, at `+0xA6` / `+0xC7`. Both are set together, each 1–32 bytes | **Yes** |
+| `--wifi-ssid` + `--wifi-password` | Same sequence as the app's setup: SSID, password, connect. The script then polls until the state is "connected" | No: ESPHome uses the Wi-Fi in its YAML |
+
+Notes:
+- The URI must start with `mqtt://` or `mqtts://` and be at most 127 bytes. The firmware doesn't check the length, so the script does.
+- **Read and save the original values first** (`--read-settings`) if you might want to go back to the vendor cloud. Writing ptFact replaces the factory values; the firmware's built-in defaults are only a fallback.
+- Pointing the stock firmware at your own broker this way is an alternative to the DNS redirect in Method B (§3.2).
+
 ## 3. Method B: MQTT redirect
 
 ### 3.1 Run a broker that pretends to be the vendor cloud
@@ -118,6 +140,7 @@ connection_messages true
 
 1. Add a local DNS override so `inverter-mqtt-en.easycharging-tech.com` resolves to your broker's IP (OPNsense, Pi-hole, AdGuard Home, OpenWRT, …).
 2. Power-cycle the inverter, or wait for it to reconnect.
+   Alternatively, while BLE is in range, skip the DNS override and set the broker directly with `ble_ota.py --mqtt-uri` (§2.4).
 3. In the Mosquitto log, find the connection. The **client ID is `<model>/<deviceId>`**:
 
    ```

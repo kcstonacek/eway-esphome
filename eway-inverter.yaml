@@ -11,7 +11,18 @@
 substitutions:
   name: eway-inverter
   friendly_name: Eway inverter
-  poll_interval: 10s          # stock firmware polls about every 10 s
+  poll_seconds: "10"          # normal telemetry poll (stock firmware polls about every 10 s)
+  # Microgrid frequency response curve (see microinv::droop_limit). Fixed at build time, so
+  # nothing about it is written to flash.
+  fr_start_freq: "50.2"       # below this: full power (anything under 50 Hz included)
+  fr_step_w: "200"            # immediate reduction at fr_start_freq
+  fr_min_freq: "52.8"         # from here to fr_off_freq: fr_min_w
+  fr_min_w: "100"
+  fr_off_freq: "53.0"         # at/above this the output is disconnected
+  fr_reconnect_freq: "52.5"   # reconnect once the frequency falls to this
+  fr_shape: "2.0"             # 1 = linear between start and min; 2 = drops fast at first
+  fr_min_step: "20"           # smallest power-limit change (W) worth sending to the MCU
+  limit_selector: "0x81"      # power-limit selector byte; stock app uses 0x81 (see microinv_proto.h)
   max_power: "1600"           # rated power reported by the MCU ("Rated power" sensor); 1600 for VN4T16EU
   vendor_publish_interval: "60"   # seconds between data/post messages to the vendor cloud
   vendor_verify_ssl: "true"   # set "false" if the vendor broker's certificate is not publicly trusted
@@ -84,6 +95,8 @@ esphome:
               ESP_LOGW("microinv", "no valid ptFact broker; vendor cloud MQTT unavailable");
             }
 
+            id(user_limit) = std::isnan(id(power_limit).state) ? ${max_power} : id(power_limit).state;
+            id(fr_active).publish_state(false);
             microinv::send(id(uart_inv), microinv::req_info());
   on_shutdown:
     then:
@@ -166,26 +179,40 @@ globals:
   - id: mcu_asleep
     type: bool
     initial_value: "false"
-  - id: missed_polls
-    type: int
+  - id: last_rx_ms
+    type: uint32_t
     initial_value: "0"
+  - id: last_sensor_pub
+    type: uint32_t
+    initial_value: "0"
+  - id: last_freq
+    type: float
+    initial_value: "NAN"
+  - id: user_limit            # the Power limit slider; frequency response never exceeds it
+    type: float
+    initial_value: "${max_power}"
+  - id: fr_disconnected       # true while frequency response has opened the grid connection
+    type: bool
+    initial_value: "false"
   - id: last_vendor_pub
     type: uint32_t
     initial_value: "0"
 
 interval:
-  # Telemetry poll (paused while the MCU says it is asleep, e.g. at night).
-  - interval: ${poll_interval}
+  # Telemetry poll: every second while microgrid frequency response is on, otherwise every
+  # ${poll_seconds} s. Paused while the MCU says it is asleep (e.g. at night).
+  - interval: 1s
     then:
       - lambda: |-
           static uint32_t last_ms = millis();
+          static uint32_t tick = 0;
           uint32_t now = millis();
           microinv::energy().run_seconds += (now - last_ms) / 1000;
           last_ms = now - (now - last_ms) % 1000;
+          if (now - id(last_rx_ms) > 60000) id(link_ok).publish_state(false);
           if (id(mcu_asleep)) return;
-          if (++id(missed_polls) > 5) {
-            id(link_ok).publish_state(false);
-          }
+          tick++;
+          if (!id(fr_enable).state && tick % ${poll_seconds} != 0) return;
           microinv::send(id(uart_inv), microinv::req_telemetry());
 
   # Persist energy totals.
@@ -206,8 +233,11 @@ interval:
               case microinv::CMD_TELEMETRY: {
                 microinv::Telemetry t;
                 if (!microinv::parse_telemetry(f, t)) { ESP_LOGW("microinv", "bad telemetry frame"); break; }
-                id(missed_polls) = 0;
+                uint32_t now = millis();
+                id(last_rx_ms) = now;
                 id(link_ok).publish_state(true);
+                id(last_freq) = t.grid_freq;
+                if (id(fr_enable).state) id(apply_power_limit).execute();
                 if (id(mcu_asleep)) { id(mcu_asleep) = false; id(mcu_sleeping).publish_state(false); }
 
                 // day rollover for "today" counters
@@ -229,13 +259,19 @@ interval:
                 sensor::Sensor *pd[4] = {id(ch1_energy_today), id(ch2_energy_today), id(ch3_energy_today), id(ch4_energy_today)};
                 sensor::Sensor *pe[4] = {id(ch1_energy_total), id(ch2_energy_total), id(ch3_energy_total), id(ch4_energy_total)};
                 sensor::Sensor *pc[4] = {id(ch1_error), id(ch2_error), id(ch3_error), id(ch4_error)};
+                sensor::Sensor *pr[4] = {id(ch1_run_state), id(ch2_run_state), id(ch3_run_state), id(ch4_run_state)};
+                text_sensor::TextSensor *ps[4] = {id(ch1_status), id(ch2_status), id(ch3_status), id(ch4_status)};
 
-                id(grid_voltage).publish_state(t.grid_voltage);
                 id(grid_freq).publish_state(t.grid_freq);
+                // With 1 s polling, publish the rest only every ${poll_seconds} s to keep Home Assistant quiet.
+                bool publish_now = now - id(last_sensor_pub) >= ${poll_seconds} * 1000UL - 500;
+                if (publish_now) id(last_sensor_pub) = now;
+                if (publish_now) id(grid_voltage).publish_state(t.grid_voltage);
                 float total_p = 0, today = 0, total = 0;
                 for (int i = 0; i < t.n && i < 4; i++) {
                   const auto &c = t.ch[i];
                   total_p += c.power_w; today += e.today_wh[i]; total += e.total_kwh[i];
+                  if (!publish_now) continue;
                   pw[i]->publish_state(c.power_w);
                   pv[i]->publish_state(c.pv_voltage);
                   pi[i]->publish_state(c.pv_current);
@@ -243,15 +279,19 @@ interval:
                   pd[i]->publish_state(e.today_wh[i]);
                   pe[i]->publish_state(e.total_kwh[i]);
                   pc[i]->publish_state(microinv::err_code(c.warn, c.err));
+                  pr[i]->publish_state(microinv::run_state(c.status));
+                  const char *st = microinv::channel_status(c);
+                  if (ps[i]->state != st) ps[i]->publish_state(st);
                 }
-                id(total_power).publish_state(total_p);
-                id(energy_today).publish_state(today / 1000.0f);
-                id(energy_total).publish_state(total);
-                id(channels).publish_state(t.n);
-                id(run_time).publish_state(e.run_seconds / 3600.0f);
+                id(total_power).publish_state(total_p);   // every poll: shows the response
+                if (publish_now) {
+                  id(energy_today).publish_state(today / 1000.0f);
+                  id(energy_total).publish_state(total);
+                  id(channels).publish_state(t.n);
+                  id(run_time).publish_state(e.run_seconds / 3600.0f);
+                }
 
                 // vendor cloud data/post
-                uint32_t now = millis();
                 if (id(vendor_mqtt).is_connected() &&
                     (id(last_vendor_pub) == 0 || now - id(last_vendor_pub) >= ${vendor_publish_interval} * 1000UL)) {
                   id(last_vendor_pub) = now;
@@ -303,7 +343,57 @@ interval:
             }
           }
 
+script:
+  # Sends the effective power limit: the Power limit slider, reduced by the frequency response
+  # when it is on. Only sends when the value has changed enough (see fr_min_step).
+  - id: apply_power_limit
+    mode: queued
+    max_runs: 3
+    then:
+      - lambda: |-
+          static const microinv::DroopCurve curve{${fr_start_freq}f, ${fr_min_freq}f, ${fr_off_freq}f,
+                                                  ${fr_step_w}.0f, ${fr_min_w}.0f, ${fr_shape}f};
+          const float pmax = id(user_limit);
+          const bool fr_on = id(fr_enable).state;
+          const float f = id(last_freq);
+          float target = pmax;
+          if (fr_on && !std::isnan(f)) target = microinv::droop_limit(f, pmax, curve);
+          const bool off = fr_on && !std::isnan(f) && target <= 0.0f;
+          // While disconnected keep the last real limit (p_min) rather than writing 0 W.
+          int w = (int) (roundf((off ? std::min((float) ${fr_min_w}, pmax) : target) / 10.0f) * 10.0f);
+          if (w < 0) w = 0;
+          if (id(fr_limit).state != (float) (off ? 0 : w)) id(fr_limit).publish_state(off ? 0 : w);
+          id(fr_active).publish_state(fr_on && (off || w < (int) pmax));
+          if (microinv::limit_should_send(w, (int) pmax, ${fr_min_step})) {
+            microinv::send(id(uart_inv), microinv::req_power_limit((uint16_t) w, ${limit_selector}));
+            microinv::limit_mark_sent(w);
+            ESP_LOGI("microinv", "power limit -> %d W (f=%.1f Hz, FR %s)", w, f, fr_on ? "on" : "off");
+          }
+          // Disconnect at/above fr_off_freq; reconnect at/below fr_reconnect_freq. Only undoes
+          // its own disconnect, and holds the state in RAM only.
+          if (fr_on && !std::isnan(f)) {
+            if (off && !id(fr_disconnected) && id(output_enabled).state) {
+              id(fr_disconnected) = true;
+              ESP_LOGW("microinv", "f=%.1f Hz >= ${fr_off_freq} Hz: disconnecting output", f);
+              id(output_enabled).turn_off();
+            } else if (id(fr_disconnected) && f <= ${fr_reconnect_freq}f + 0.005f) {
+              id(fr_disconnected) = false;
+              ESP_LOGW("microinv", "f=%.1f Hz: reconnecting output", f);
+              id(output_enabled).turn_on();
+            }
+          } else if (id(fr_disconnected)) {
+            id(fr_disconnected) = false;
+            id(output_enabled).turn_on();
+          }
+
+
 sensor:
+  - platform: template
+    id: fr_limit
+    name: Effective power limit
+    unit_of_measurement: W
+    accuracy_decimals: 0
+    icon: mdi:sine-wave
   - platform: template
     id: grid_voltage
     name: Grid voltage
@@ -366,6 +456,7 @@ sensor:
   - { platform: template, id: ch1_energy_today, name: PV1 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
   - { platform: template, id: ch1_energy_total, name: PV1 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: ch1_error,   name: PV1 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch1_run_state, name: PV1 run state, accuracy_decimals: 0, entity_category: diagnostic }
   - { platform: template, id: ch2_power,   name: PV2 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch2_voltage, name: PV2 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch2_current, name: PV2 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
@@ -373,6 +464,7 @@ sensor:
   - { platform: template, id: ch2_energy_today, name: PV2 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
   - { platform: template, id: ch2_energy_total, name: PV2 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: ch2_error,   name: PV2 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch2_run_state, name: PV2 run state, accuracy_decimals: 0, entity_category: diagnostic }
   - { platform: template, id: ch3_power,   name: PV3 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch3_voltage, name: PV3 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch3_current, name: PV3 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
@@ -380,6 +472,7 @@ sensor:
   - { platform: template, id: ch3_energy_today, name: PV3 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
   - { platform: template, id: ch3_energy_total, name: PV3 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: ch3_error,   name: PV3 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch3_run_state, name: PV3 run state, accuracy_decimals: 0, entity_category: diagnostic }
   - { platform: template, id: ch4_power,   name: PV4 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch4_voltage, name: PV4 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
   - { platform: template, id: ch4_current, name: PV4 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
@@ -387,6 +480,7 @@ sensor:
   - { platform: template, id: ch4_energy_today, name: PV4 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
   - { platform: template, id: ch4_energy_total, name: PV4 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
   - { platform: template, id: ch4_error,   name: PV4 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch4_run_state, name: PV4 run state, accuracy_decimals: 0, entity_category: diagnostic }
   # ---- stock firmware / partition diagnostics
   - platform: template
     id: stock_energy
@@ -412,6 +506,10 @@ sensor:
 
 binary_sensor:
   - platform: template
+    id: fr_active
+    name: Frequency response active
+    icon: mdi:sine-wave
+  - platform: template
     id: link_ok
     name: MCU link
     device_class: connectivity
@@ -427,6 +525,22 @@ binary_sensor:
     lambda: return id(vendor_mqtt).is_connected();
 
 text_sensor:
+  - platform: template
+    id: ch1_status
+    name: PV1 status
+    icon: mdi:solar-panel
+  - platform: template
+    id: ch2_status
+    name: PV2 status
+    icon: mdi:solar-panel
+  - platform: template
+    id: ch3_status
+    name: PV3 status
+    icon: mdi:solar-panel
+  - platform: template
+    id: ch4_status
+    name: PV4 status
+    icon: mdi:solar-panel
   - platform: template
     id: mcu_info
     name: Inverter MCU info
@@ -450,6 +564,21 @@ text_sensor:
   - { platform: template, id: partition_table, name: Partition table,      entity_category: diagnostic }
 
 switch:
+  # Microgrid frequency response (e.g. Victron AC-coupling frequency shift). When on, telemetry is
+  # polled every second, the power limit follows the curve set in substitutions (fr_*), and the
+  # output is disconnected at fr_off_freq.
+  - platform: template
+    id: fr_enable
+    name: Microgrid frequency response
+    icon: mdi:sine-wave
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    on_turn_on:
+      - script.execute: apply_power_limit
+    on_turn_off:
+      - lambda: id(last_freq) = NAN;
+      - script.execute: apply_power_limit
   # App "grid-connected switch" = cloud "inverter-lock". ON = grid-connected (exporting).
   # UART1 cmd 0x04 sub 0x01: value 0 = grid-connected, value 1 = output disconnected (confirmed on hardware).
   # State is read back from byte 2 of the 0x01 info reply (0 = grid-connected).
@@ -526,8 +655,6 @@ button:
           ESP_LOGI("microinv", "energy today and lifetime totals reset");
 
 number:
-  # Cloud "vn-power": the stock firmware passes the app's value straight to the MCU (no scaling),
-  # so this is assumed to be watts. The MCU has no read-back, so the slider shows the last value set.
   - platform: template
     id: power_limit
     name: Power limit
@@ -537,7 +664,8 @@ number:
     step: 10
     mode: slider
     optimistic: true
-    restore_value: true
+    restore_value: false        # not written to flash; starts at full power after each boot
     initial_value: ${max_power}
     set_action:
-      - lambda: microinv::send(id(uart_inv), microinv::req_power_limit((uint16_t) x));
+      - lambda: id(user_limit) = x;
+      - script.execute: apply_power_limit
