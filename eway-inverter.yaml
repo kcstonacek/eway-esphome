@@ -1,0 +1,543 @@
+# ESPHome replacement firmware for the "MicroInv Model 2" comms module (ESP32-C3).
+# Talks to the inverter's control MCU on UART1 (GPIO6 TX / GPIO7 RX, 115200 8N1)
+# using the protocol recovered from the stock firmware v1.7 (see microinv_proto.h).
+#
+# FIRST INSTALL WITHOUT SERIAL ACCESS: deliver ONLY the OTA image (<name>-firmware.ota.bin)
+# through the stock firmware's "NET" OTA command (see docs/FLASH.md and tools/push_ota.py). That path writes only into the
+# spare OTA app slot, so the stock partition table, ptFact/ptFactBK and the record partition stay intact.
+# Never use the factory image or the ESPHome web flasher's "erase" on this device.
+# Nothing in this config writes to ptFact or the stock RECORD_SPACE; they are only read.
+
+substitutions:
+  name: eway-inverter
+  friendly_name: Eway inverter
+  poll_interval: 10s          # stock firmware polls about every 10 s
+  max_power: "1600"           # rated power reported by the MCU ("Rated power" sensor); 1600 for VN4T16EU
+  vendor_publish_interval: "60"   # seconds between data/post messages to the vendor cloud
+  vendor_verify_ssl: "true"   # set "false" if the vendor broker's certificate is not publicly trusted
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - microinv_proto.h
+  on_boot:
+    - priority: 600
+      then:
+        - lambda: microinv_mark_app_valid();
+    - priority: -100
+      then:
+        - lambda: |-
+            // ---- stock data (read-only) ----
+            auto &f = microinv::factory();
+            microinv::read_factory(f);
+            microinv::read_stock_record(microinv::stock_record());
+            microinv::load_energy();
+
+            id(fact_source).publish_state(f.source);
+            id(fact_model).publish_state(f.valid ? f.model : "");
+            id(fact_device_id).publish_state(f.valid ? f.device_id : "");
+            id(fact_uri).publish_state(f.valid ? f.uri : "");
+            id(fact_user).publish_state(f.valid ? f.username : "");
+            id(fact_pass).publish_state(f.valid ? f.password : "");
+            const auto &r = microinv::stock_record();
+            if (r.valid) {
+              id(stock_energy).publish_state(r.kwh[0] + r.kwh[1] + r.kwh[2] + r.kwh[3]);
+              id(stock_runtime).publish_state(r.run_seconds / 3600.0f);
+            }
+            uint32_t slot = 0;
+            std::string parts = microinv::partition_summary(slot);
+            ESP_LOGI("microinv", "partitions: %s", parts.c_str());
+            id(partition_table).publish_state(parts.substr(0, 250));
+            id(app_slot_size).publish_state(slot / 1024.0f);
+            id(mcu_sleeping).publish_state(false);
+
+            // ---- vendor cloud MQTT client (enabled by the "Vendor cloud MQTT" switch) ----
+            std::string host; uint16_t port = 0; bool tls = false;
+            if (f.valid && microinv::parse_uri(f.uri, host, port, tls)) {
+              id(vendor_mqtt).set_broker_address(host);
+              id(vendor_mqtt).set_broker_port(port);
+              id(vendor_mqtt).set_username(f.username);
+              id(vendor_mqtt).set_password(f.password);
+              id(vendor_mqtt).set_client_id(f.model + "/" + f.device_id);
+              std::string base = "/" + f.model + "/" + f.device_id + "/";
+              auto handler = [](const std::string &topic, const std::string &payload) {
+                std::string cid; double v = 0;
+                if (!microinv::parse_vendor_cmd(payload, cid, v)) return;
+                ESP_LOGI("microinv", "vendor cmd %s = %.0f", cid.c_str(), v);
+                if (cid == "inverter-lock") {
+                  // The vendor's "lock" means grid-connected: 1 = connected (stock sends UART value 0).
+                  if (v != 0) id(output_enabled).turn_on(); else id(output_enabled).turn_off();
+                } else if (cid == "vn-restart") {
+                  microinv::send(id(uart_inv), microinv::req_restart());
+                } else if (cid == "vn-power") {
+                  auto call = id(power_limit).make_call();
+                  call.set_value(v);
+                  call.perform();
+                } else {
+                  ESP_LOGW("microinv", "vendor cmd '%s' not supported", cid.c_str());
+                }
+              };
+              id(vendor_mqtt).subscribe(base + "function/get", handler, 1);
+              id(vendor_mqtt).subscribe(base + "property/get", handler, 1);
+            } else {
+              ESP_LOGW("microinv", "no valid ptFact broker; vendor cloud MQTT unavailable");
+            }
+
+            microinv::send(id(uart_inv), microinv::req_info());
+  on_shutdown:
+    then:
+      - lambda: microinv::save_energy();
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO            # DEBUG adds size; raise only after the first install
+  hardware_uart: USB_SERIAL_JTAG   # keep logs off UART0/UART1
+  baud_rate: 0
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${name} fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:
+
+# Boot-loop protection: after repeated failed boots ESPHome starts in a minimal
+# OTA-only mode so you can push a fixed build without serial access.
+safe_mode:
+  num_attempts: 5
+  reboot_timeout: 10min
+
+# Vendor cloud MQTT (temporary). Broker, port, username, password and client id are taken from
+# ptFact at boot; the values below are placeholders. Off by default: use the "Vendor cloud MQTT"
+# switch. Publishes the stock info/post and data/post messages and accepts the app's lock,
+# restart and power-limit commands. No ESPHome entity topics or discovery are published.
+mqtt:
+  id: vendor_mqtt
+  broker: inverter-mqtt-en.easycharging-tech.com
+  port: 8883
+  tls: true
+  verify_ssl: ${vendor_verify_ssl}
+  enable_on_boot: false
+  reboot_timeout: 0s       # never reboot the module because the cloud is unreachable
+  keepalive: 60s
+  discovery: false
+  topic_prefix: null       # null = no ESPHome entity topics, no birth/will/shutdown messages
+  log_topic: null
+  on_connect:
+    - lambda: |-
+        const auto &f = microinv::factory();
+        microinv::Info inf{}; bool ok = microinv::last_info_valid();
+        if (ok) inf = microinv::last_info();
+        id(vendor_mqtt).publish("/" + f.model + "/" + f.device_id + "/info/post",
+                                microinv::build_info_post(id(wifi_ssid).state, inf, ok), 1);
+
+uart:
+  id: uart_inv
+  tx_pin: GPIO6
+  rx_pin: GPIO7
+  baud_rate: 115200
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 512
+
+globals:
+  - id: mcu_asleep
+    type: bool
+    initial_value: "false"
+  - id: missed_polls
+    type: int
+    initial_value: "0"
+  - id: last_vendor_pub
+    type: uint32_t
+    initial_value: "0"
+
+interval:
+  # Telemetry poll (paused while the MCU says it is asleep, e.g. at night).
+  - interval: ${poll_interval}
+    then:
+      - lambda: |-
+          static uint32_t last_ms = millis();
+          uint32_t now = millis();
+          microinv::energy().run_seconds += (now - last_ms) / 1000;
+          last_ms = now - (now - last_ms) % 1000;
+          if (id(mcu_asleep)) return;
+          if (++id(missed_polls) > 5) {
+            id(link_ok).publish_state(false);
+          }
+          microinv::send(id(uart_inv), microinv::req_telemetry());
+
+  # Persist energy totals.
+  - interval: 5min
+    then:
+      - lambda: microinv::save_energy();
+
+  # Receive and dispatch frames from the MCU.
+  - interval: 20ms
+    then:
+      - lambda: |-
+          uint8_t b;
+          while (id(uart_inv).available() && id(uart_inv).read_byte(&b)) {
+            if (!microinv::decoder().feed(b)) continue;
+            const auto &f = microinv::decoder().frame();
+            ESP_LOGV("microinv", "RX %s", format_hex_pretty(f).c_str());
+            switch (f[0]) {
+              case microinv::CMD_TELEMETRY: {
+                microinv::Telemetry t;
+                if (!microinv::parse_telemetry(f, t)) { ESP_LOGW("microinv", "bad telemetry frame"); break; }
+                id(missed_polls) = 0;
+                id(link_ok).publish_state(true);
+                if (id(mcu_asleep)) { id(mcu_asleep) = false; id(mcu_sleeping).publish_state(false); }
+
+                // day rollover for "today" counters
+                auto &e = microinv::energy();
+                auto tm = id(ha_time).now();
+                if (tm.is_valid()) {
+                  uint16_t day = (uint16_t) (tm.year * 366u + tm.day_of_year);
+                  if (e.day != day) {
+                    if (e.day != 0xFFFF) for (auto &w : e.today_wh) w = 0;
+                    e.day = day;
+                  }
+                }
+                microinv::tracker().update(t, e);
+
+                sensor::Sensor *pw[4] = {id(ch1_power), id(ch2_power), id(ch3_power), id(ch4_power)};
+                sensor::Sensor *pv[4] = {id(ch1_voltage), id(ch2_voltage), id(ch3_voltage), id(ch4_voltage)};
+                sensor::Sensor *pi[4] = {id(ch1_current), id(ch2_current), id(ch3_current), id(ch4_current)};
+                sensor::Sensor *pt[4] = {id(ch1_temp), id(ch2_temp), id(ch3_temp), id(ch4_temp)};
+                sensor::Sensor *pd[4] = {id(ch1_energy_today), id(ch2_energy_today), id(ch3_energy_today), id(ch4_energy_today)};
+                sensor::Sensor *pe[4] = {id(ch1_energy_total), id(ch2_energy_total), id(ch3_energy_total), id(ch4_energy_total)};
+                sensor::Sensor *pc[4] = {id(ch1_error), id(ch2_error), id(ch3_error), id(ch4_error)};
+
+                id(grid_voltage).publish_state(t.grid_voltage);
+                id(grid_freq).publish_state(t.grid_freq);
+                float total_p = 0, today = 0, total = 0;
+                for (int i = 0; i < t.n && i < 4; i++) {
+                  const auto &c = t.ch[i];
+                  total_p += c.power_w; today += e.today_wh[i]; total += e.total_kwh[i];
+                  pw[i]->publish_state(c.power_w);
+                  pv[i]->publish_state(c.pv_voltage);
+                  pi[i]->publish_state(c.pv_current);
+                  pt[i]->publish_state(c.temperature);
+                  pd[i]->publish_state(e.today_wh[i]);
+                  pe[i]->publish_state(e.total_kwh[i]);
+                  pc[i]->publish_state(microinv::err_code(c.warn, c.err));
+                }
+                id(total_power).publish_state(total_p);
+                id(energy_today).publish_state(today / 1000.0f);
+                id(energy_total).publish_state(total);
+                id(channels).publish_state(t.n);
+                id(run_time).publish_state(e.run_seconds / 3600.0f);
+
+                // vendor cloud data/post
+                uint32_t now = millis();
+                if (id(vendor_mqtt).is_connected() &&
+                    (id(last_vendor_pub) == 0 || now - id(last_vendor_pub) >= ${vendor_publish_interval} * 1000UL)) {
+                  id(last_vendor_pub) = now;
+                  const auto &fi = microinv::factory();
+                  id(vendor_mqtt).publish("/" + fi.model + "/" + fi.device_id + "/data/post",
+                                          microinv::build_data_post(t, e), 1);
+                }
+                break;
+              }
+              case microinv::CMD_INFO: {
+                microinv::Info inf;
+                if (microinv::parse_info(f, inf)) {
+                  microinv::set_last_info(inf);
+                  char buf[96];
+                  snprintf(buf, sizeof(buf), "%s, proto v%u, %uW, hw v%.1f, sw v%.1f", microinv::chip_name(inf.type),
+                           inf.proto, inf.rated_w, inf.hw / 10.0f, inf.sw / 10.0f);
+                  id(mcu_info).publish_state(buf);
+                  id(rated_power).publish_state(inf.rated_w);
+                  id(output_enabled).publish_state(inf.grid_connected);
+                  if (id(vendor_mqtt).is_connected()) {
+                    const auto &fi = microinv::factory();
+                    id(vendor_mqtt).publish("/" + fi.model + "/" + fi.device_id + "/info/post",
+                                            microinv::build_info_post(id(wifi_ssid).state, inf, true), 1);
+                  }
+                }
+                break;
+              }
+              case microinv::CMD_CONTROL:
+                // Echo of the command; the real state is re-read from the info reply.
+                break;
+              case microinv::CMD_POWER_LIMIT:
+                ESP_LOGI("microinv", "power-limit reply %s", format_hex_pretty(f).c_str());
+                break;
+              case microinv::CMD_MCU_EVENT: {
+                if (f.size() < 4 || (f[2] & 0x7F) != 1) break;
+                bool sleep_evt = (f[2] & 0x80) && f[3] == 1;
+                bool wake_evt  = (f[2] & 0x80) && f[3] != 1;
+                if (sleep_evt) { id(mcu_asleep) = true;  ESP_LOGI("microinv", "MCU sleep");
+                                 microinv::save_energy(); }
+                if (wake_evt)  { id(mcu_asleep) = false; ESP_LOGI("microinv", "MCU wakeup");
+                                 microinv::tracker().reset_after_sleep();
+                                 microinv::send(id(uart_inv), microinv::req_info()); }
+                microinv::send(id(uart_inv), microinv::ack_mcu_event(f[2], f[3]));
+                id(mcu_sleeping).publish_state(id(mcu_asleep));
+                break;
+              }
+              default:
+                ESP_LOGD("microinv", "unhandled cmd 0x%02X: %s", f[0], format_hex_pretty(f).c_str());
+            }
+          }
+
+sensor:
+  - platform: template
+    id: grid_voltage
+    name: Grid voltage
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: grid_freq
+    name: Grid frequency
+    unit_of_measurement: Hz
+    device_class: frequency
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: total_power
+    name: AC power
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+  # Energy counted the same way as the stock firmware (sum of the MCU counter's increases),
+  # continuing from the stock firmware's lifetime totals.
+  - platform: template
+    id: energy_today
+    name: Energy today
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    id: energy_total
+    name: Energy total
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    id: rated_power
+    name: Rated power
+    unit_of_measurement: W
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    id: channels
+    name: PV channels
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    id: run_time
+    name: Run time
+    unit_of_measurement: h
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  # ---- per channel
+  - { platform: template, id: ch1_power,   name: PV1 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch1_voltage, name: PV1 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch1_current, name: PV1 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
+  - { platform: template, id: ch1_temp,    name: PV1 temperature, unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch1_energy_today, name: PV1 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
+  - { platform: template, id: ch1_energy_total, name: PV1 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: ch1_error,   name: PV1 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch2_power,   name: PV2 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch2_voltage, name: PV2 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch2_current, name: PV2 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
+  - { platform: template, id: ch2_temp,    name: PV2 temperature, unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch2_energy_today, name: PV2 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
+  - { platform: template, id: ch2_energy_total, name: PV2 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: ch2_error,   name: PV2 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch3_power,   name: PV3 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch3_voltage, name: PV3 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch3_current, name: PV3 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
+  - { platform: template, id: ch3_temp,    name: PV3 temperature, unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch3_energy_today, name: PV3 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
+  - { platform: template, id: ch3_energy_total, name: PV3 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: ch3_error,   name: PV3 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  - { platform: template, id: ch4_power,   name: PV4 power,       unit_of_measurement: W,  device_class: power,       state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch4_voltage, name: PV4 voltage,     unit_of_measurement: V,  device_class: voltage,     state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch4_current, name: PV4 current,     unit_of_measurement: A,  device_class: current,     state_class: measurement, accuracy_decimals: 2 }
+  - { platform: template, id: ch4_temp,    name: PV4 temperature, unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1 }
+  - { platform: template, id: ch4_energy_today, name: PV4 energy today, unit_of_measurement: Wh, device_class: energy, state_class: total_increasing, accuracy_decimals: 0 }
+  - { platform: template, id: ch4_energy_total, name: PV4 energy total, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 3 }
+  - { platform: template, id: ch4_error,   name: PV4 error code,  accuracy_decimals: 0, entity_category: diagnostic }
+  # ---- stock firmware / partition diagnostics
+  - platform: template
+    id: stock_energy
+    name: Stock lifetime energy
+    unit_of_measurement: kWh
+    accuracy_decimals: 3
+    entity_category: diagnostic
+  - platform: template
+    id: stock_runtime
+    name: Stock run time
+    unit_of_measurement: h
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    id: app_slot_size
+    name: App slot size
+    unit_of_measurement: KB
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 60s
+
+binary_sensor:
+  - platform: template
+    id: link_ok
+    name: MCU link
+    device_class: connectivity
+    entity_category: diagnostic
+  - platform: template
+    id: mcu_sleeping
+    name: Inverter asleep
+    entity_category: diagnostic
+  - platform: template
+    name: Vendor cloud connected
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: return id(vendor_mqtt).is_connected();
+
+text_sensor:
+  - platform: template
+    id: mcu_info
+    name: Inverter MCU info
+    entity_category: diagnostic
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+    ssid:
+      id: wifi_ssid
+      name: Connected SSID
+    mac_address:
+      name: MAC address
+  # ptFact (factory data partition 0x41/0x00), read-only
+  - { platform: template, id: fact_source,    name: Factory data source,   entity_category: diagnostic }
+  - { platform: template, id: fact_model,     name: Factory model,         entity_category: diagnostic }
+  - { platform: template, id: fact_device_id, name: Factory device ID,     entity_category: diagnostic }
+  - { platform: template, id: fact_uri,       name: Cloud MQTT URI,        entity_category: diagnostic }
+  - { platform: template, id: fact_user,      name: Cloud MQTT username,   entity_category: diagnostic }
+  # Shown in full: anyone with access to this device in Home Assistant can read it.
+  - { platform: template, id: fact_pass,      name: Cloud MQTT password,   entity_category: diagnostic, icon: mdi:key }
+  - { platform: template, id: partition_table, name: Partition table,      entity_category: diagnostic }
+
+switch:
+  # App "grid-connected switch" = cloud "inverter-lock". ON = grid-connected (exporting).
+  # UART1 cmd 0x04 sub 0x01: value 0 = grid-connected, value 1 = output disconnected (confirmed on hardware).
+  # State is read back from byte 2 of the 0x01 info reply (0 = grid-connected).
+  - platform: template
+    id: output_enabled
+    name: Grid connected
+    icon: mdi:transmission-tower-export
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: microinv::send(id(uart_inv), microinv::req_grid(true));
+      - delay: 1s
+      - lambda: microinv::send(id(uart_inv), microinv::req_info());
+    turn_off_action:
+      - lambda: microinv::send(id(uart_inv), microinv::req_grid(false));
+      - delay: 1s
+      - lambda: microinv::send(id(uart_inv), microinv::req_info());
+  # Temporary: report to the manufacturer's cloud as the stock firmware did.
+  - platform: template
+    id: vendor_mqtt_switch
+    name: Vendor cloud MQTT
+    icon: mdi:cloud-upload
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    turn_on_action:
+      - lambda: |-
+          if (microinv::factory().valid) { id(last_vendor_pub) = 0; id(vendor_mqtt).enable(); }
+          else ESP_LOGW("microinv", "no ptFact data; vendor cloud not started");
+    turn_off_action:
+      - lambda: id(vendor_mqtt).disable();
+
+button:
+  - platform: template
+    name: Restart inverter MCU
+    on_press:
+      - lambda: microinv::send(id(uart_inv), microinv::req_restart());
+  - platform: template
+    name: Request MCU info
+    entity_category: diagnostic
+    on_press:
+      - lambda: microinv::send(id(uart_inv), microinv::req_info());
+  - platform: restart
+    name: ESP32 restart
+  # Clear the energy counters kept by this firmware (the stock RECORD_SPACE values are never touched).
+  - platform: template
+    name: Reset energy today
+    icon: mdi:counter
+    entity_category: config
+    on_press:
+      - lambda: |-
+          auto &e = microinv::energy();
+          for (auto &w : e.today_wh) w = 0;
+          microinv::save_energy();
+          sensor::Sensor *pd[4] = {id(ch1_energy_today), id(ch2_energy_today), id(ch3_energy_today), id(ch4_energy_today)};
+          for (auto *p : pd) p->publish_state(0);
+          id(energy_today).publish_state(0);
+          ESP_LOGI("microinv", "energy today reset");
+  - platform: template
+    name: Reset energy total
+    icon: mdi:counter
+    entity_category: config
+    on_press:
+      - lambda: |-
+          auto &e = microinv::energy();
+          for (auto &k : e.total_kwh) k = 0;
+          for (auto &w : e.today_wh) w = 0;
+          microinv::save_energy();
+          sensor::Sensor *pd[4] = {id(ch1_energy_today), id(ch2_energy_today), id(ch3_energy_today), id(ch4_energy_today)};
+          sensor::Sensor *pe[4] = {id(ch1_energy_total), id(ch2_energy_total), id(ch3_energy_total), id(ch4_energy_total)};
+          for (auto *p : pd) p->publish_state(0);
+          for (auto *p : pe) p->publish_state(0);
+          id(energy_today).publish_state(0);
+          id(energy_total).publish_state(0);
+          ESP_LOGI("microinv", "energy today and lifetime totals reset");
+
+number:
+  # Cloud "vn-power": the stock firmware passes the app's value straight to the MCU (no scaling),
+  # so this is assumed to be watts. The MCU has no read-back, so the slider shows the last value set.
+  - platform: template
+    id: power_limit
+    name: Power limit
+    unit_of_measurement: W
+    min_value: 0
+    max_value: ${max_power}
+    step: 10
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: ${max_power}
+    set_action:
+      - lambda: microinv::send(id(uart_inv), microinv::req_power_limit((uint16_t) x));
